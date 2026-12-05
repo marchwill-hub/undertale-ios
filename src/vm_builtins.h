@@ -4,6 +4,9 @@
 #include "common.h"
 #include "vm.h"
 
+// Forward declaration (needed by the VM container helpers below)
+typedef struct Runner Runner;
+
 // ===[ Built-in Variable ID Enum ]===
 typedef enum {
     BUILTIN_VAR_UNKNOWN = -1,
@@ -276,6 +279,10 @@ typedef enum {
     // Async system
     BUILTIN_VAR_ASYNC_LOAD,
     BUILTIN_VAR_EVENT_DATA,
+
+    // GM 2024.x network constants
+    BUILTIN_VAR_NETWORK_SOCKET_TCP,
+    BUILTIN_VAR_NETWORK_SOCKET_UDP,
 } BuiltinVarId;
 
 void VMBuiltins_registerAll(VMContext* ctx);
@@ -285,5 +292,13 @@ bool VMBuiltins_isInstanceScopedBuiltinVar(int16_t builtinVarId);
 void VMBuiltins_checkIfBuiltinVarTableIsSorted(void);
 RValue VMBuiltins_getVariable(VMContext* ctx, Instance* inst, int16_t builtinVarId, const char* name, int32_t arrayIndex);
 void VMBuiltins_setVariable(VMContext* ctx, Instance* inst, int16_t builtinVarId, const char* name, RValue val, int32_t arrayIndex);
+
+// Helpers exposed for non-VM subsystems (e.g. the network module) to allocate and
+// release VM-owned containers (ds_map, GML buffers). The returned id is an index
+// into the Runner's pool and is valid until the Runner is destroyed or the id is
+// explicitly freed.
+int32_t VMCreateDsMap(Runner* runner);
+void VMFreeDsMap(Runner* runner, int32_t mapId);
+int32_t VMCreateBufferFromData(Runner* runner, const void* data, size_t size);
 
 #endif /* _BS_VM_BUILTINS_H_ */

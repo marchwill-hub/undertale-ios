@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
@@ -31,9 +32,38 @@ int main(int argc, char* argv[]) {
     // Touches are handled by the on-screen controls, don't also turn them into mouse clicks
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
 
-    // data.win and the external music .ogg files are copied into the root of the .app bundle
-    static char dataWinPath[1024];
-    snprintf(dataWinPath, sizeof(dataWinPath), "%sdata.win", SDL_GetBasePath());
+    // data.win and the external audio files are copied into the app bundle. CMake/Xcode
+    // may place them at the bundle root, in Resources/, or in Contents/Resources/, so
+    // search each candidate and use the first directory that actually contains data.win.
+    // The overlay file system roots at dirname(data.win), so the .dat/.ogg files must
+    // sit in that same directory for audio to resolve.
+    static char dataWinPath[2048];
+    {
+        const char* base = SDL_GetBasePath(); // trailing slash
+        const char* candidates[] = {
+            "%s",                      // bundle root
+            "%sResources/",
+            "%sContents/Resources/",
+            "%s../Resources/",
+        };
+        bool found = false;
+        for (size_t i = 0; i < sizeof(candidates)/sizeof(candidates[0]); i++) {
+            char dir[1024];
+            snprintf(dir, sizeof(dir), candidates[i], base);
+            char candidate[1100];
+            snprintf(candidate, sizeof(candidate), "%sdata.win", dir);
+            if (access(candidate, F_OK) == 0) {
+                snprintf(dataWinPath, sizeof(dataWinPath), "%sdata.win", dir);
+                found = true;
+                logInfo("iOS: data.win found at %s\n", dataWinPath);
+                break;
+            }
+        }
+        if (!found) {
+            snprintf(dataWinPath, sizeof(dataWinPath), "%sdata.win", base);
+            logError("iOS: data.win not found in the bundle (tried base+Resources variants); expected at %s\n", dataWinPath);
+        }
+    }
 
     // Saves go to the app's Documents folder, which is exposed in the Files app so saves can be copied to/from a PC
     static char saveFolder[1024];

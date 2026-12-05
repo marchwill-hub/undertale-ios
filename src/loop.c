@@ -928,6 +928,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             PreProcessedStuff_free();
             return 1;
         }
+        logInfo("iOS: renderer created (gfx=%d)\n", gfx);
 #if defined(ENABLE_LEGACY_GL) || defined(ENABLE_MODERN_GL)
         if (gfx == LEGACY_GL || gfx == MODERN_GL) {
             switch (args.glTextureFormat) {
@@ -978,10 +979,14 @@ int loop(CommandLineArgs args, const char *argv0) {
 #endif
         }
 
+        logInfo("iOS: audio system created\n");
+
         // Initialize the runner
         Runner* runner = Runner_create(dataWin, vm, renderer, (FileSystem*) overlayFs, audioSystem, args.seed);
+        logInfo("iOS: Runner_create done\n");
 
         if (!args.lazyTextures) {
+            logInfo("iOS: loading %d textures\n", runner->dataWin->txtr.count);
             repeat(runner->dataWin->txtr.count, i) {
 #ifdef ENABLE_MODERN_GL
                 if (gfx == MODERN_GL)
@@ -993,6 +998,7 @@ int loop(CommandLineArgs args, const char *argv0) {
                     GLLegacyRenderer_ensureTextureLoaded((GLRenderer*) renderer, (int32_t) i);
 #endif
             }
+            logInfo("iOS: all textures loaded\n");
         }
         runner->debugMode = args.debug;
         runner->osType = args.osType;
@@ -1063,8 +1069,14 @@ int loop(CommandLineArgs args, const char *argv0) {
         uint64_t lastFrameTime = nowNanos();
         uint64_t lastFrameStartTime = lastFrameTime; // for delta_time
         bool shouldWindowClose = false;
+        bool loggedFirstFrame = false;
         RunnerNetwork_init();
+        logInfo("iOS: RunnerNetwork_init() done\n");
         while (true) {
+            if (!loggedFirstFrame) {
+                logInfo("iOS: main loop reached (first frame, frameCount=%d)\n", runner->frameCount);
+                loggedFirstFrame = true;
+            }
             if (runner->shouldExit || shouldWindowClose) {
                 actuallyShuttingDown = true;
                 break;

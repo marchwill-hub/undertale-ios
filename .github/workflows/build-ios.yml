@@ -125,10 +125,8 @@ jobs:
           APP="${{ steps.locate.outputs.app_path }}"
           rm -rf Payload && mkdir -p Payload
           cp -R "$APP" Payload/
-          cd Payload
-          mv butterscotch.app $APP_NAME.app
-          zip -q -r ../$APP_NAME.ipa . -x "._*" -x ".DS_Store" -x "__MACOSX"
-          cd ..
+          mv Payload/butterscotch.app Payload/$APP_NAME.app
+          zip -q -r $APP_NAME.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
           echo "=== verify IPA ==="
           python3 - "$APP_NAME.ipa" "$APP_NAME" <<'PYEOF'
           import sys, zipfile, plistlib, re

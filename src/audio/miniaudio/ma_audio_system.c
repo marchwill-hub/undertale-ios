@@ -163,6 +163,11 @@ static void maDestroy(AudioSystem* audio) {
     MaAudioSystem* ma = (MaAudioSystem*) audio;
 
     free(audio->groupGains);
+    free(audio->soundLoopStart);
+    free(audio->soundLoopEnd);
+    audio->soundLoopStart = nullptr;
+    audio->soundLoopEnd = nullptr;
+    audio->soundLoopCount = 0;
 
     repeat(MAX_LISTENERS, i) {
         ma_sound_group_uninit(&ma->listenerGroups[i]);
@@ -337,6 +342,34 @@ static int32_t maPlaySound(AudioSystem* audio, int32_t soundIndex, int32_t prior
         ma_sound_set_pitch(&slot->maSound, pitch);
     }
     ma_sound_set_looping(&slot->maSound, loop);
+
+    // Apply the per-sound loop range (GM audio_sound_loop_start/end) when looping
+    if (loop && !isStream) {
+        float loopStartSec = 0.0f, loopEndSec = 0.0f;
+        if (AudioSystem_getSoundLoopRange(audio, soundIndex, &loopStartSec, &loopEndSec)) {
+            ma_uint64 totalFrames = 0;
+            float totalSec = 0.0f;
+            if (ma_sound_get_length_in_pcm_frames(&slot->maSound, &totalFrames) == MA_SUCCESS
+                && totalFrames > 0
+                && ma_sound_get_length_in_seconds(&slot->maSound, &totalSec) == MA_SUCCESS
+                && totalSec > 0.0f) {
+                // Derive the output sample rate so we can convert GM's seconds to PCM frames.
+                ma_uint64 sampleRate = (ma_uint64) ((double) totalFrames / (double) totalSec);
+                if (sampleRate > 0) {
+                    ma_uint64 startFrame = (ma_uint64) ((double) loopStartSec * (double) sampleRate);
+                    ma_uint64 endFrame = (ma_uint64) ((double) loopEndSec * (double) sampleRate);
+                    if (startFrame > totalFrames) startFrame = totalFrames;
+                    if (endFrame > totalFrames) endFrame = totalFrames;
+                    if (endFrame > startFrame) {
+                        ma_data_source* ds = ma_sound_get_data_source(&slot->maSound);
+                        if (ds != nullptr) {
+                            ma_data_source_set_loop_point_in_pcm_frames(ds, startFrame, endFrame);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // Set up instance tracking
     slot->active = true;
@@ -943,6 +976,16 @@ static AudioSystemVtable maAudioSystemVtable;
 MaAudioSystem* MaAudioSystem_create(DataWin* dataWin) {
     MaAudioSystem* ma = (MaAudioSystem *)safeCalloc(1, sizeof(MaAudioSystem));
     ma->base.dw = dataWin;
+    uint32_t soundCount = dataWin != nullptr ? dataWin->sond.count : 0;
+    if (soundCount > 0) {
+        ma->base.soundLoopStart = (float *)safeMalloc(soundCount * sizeof(float));
+        ma->base.soundLoopEnd = (float *)safeMalloc(soundCount * sizeof(float));
+        for (uint32_t i = 0; i < soundCount; i++) {
+            ma->base.soundLoopStart[i] = -1.0f;
+            ma->base.soundLoopEnd[i] = -1.0f;
+        }
+        ma->base.soundLoopCount = soundCount;
+    }
     maAudioSystemVtable.init = maInit;
     maAudioSystemVtable.destroy = maDestroy;
     maAudioSystemVtable.update = maUpdate;

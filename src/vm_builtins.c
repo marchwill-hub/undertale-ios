@@ -10,9 +10,11 @@
 #include "renderer.h"
 #include "runner.h"
 #include "runner_gamepad.h"
+#include "runner_network.h"
 #include "matrix_math.h"
 #include "utils.h"
 #include "random.h"
+#include "stb_image_write.h"
 
 #include "stdio_compat.h"
 #include <stdlib.h>
@@ -385,6 +387,8 @@ static const BuiltinVarEntry BUILTIN_VAR_TABLE[] = {
     { "mouse_lastbutton", BUILTIN_VAR_MOUSE_LASTBUTTON },
     { "mouse_x", BUILTIN_VAR_MOUSE_X },
     { "mouse_y", BUILTIN_VAR_MOUSE_Y },
+    { "network_socket_tcp", BUILTIN_VAR_NETWORK_SOCKET_TCP },
+    { "network_socket_udp", BUILTIN_VAR_NETWORK_SOCKET_UDP },
     { "object_index", BUILTIN_VAR_OBJECT_INDEX },
     { "os_3ds", BUILTIN_VAR_OS_3DS },
     { "os_amazon", BUILTIN_VAR_OS_AMAZON },
@@ -1315,6 +1319,12 @@ RValue VMBuiltins_getVariable(VMContext* ctx, Instance* inst, int16_t builtinVar
             return RValue_makeReal(runner->health);
         case BUILTIN_VAR_CURSOR_SPRITE:
             return RValue_makeInt32(runner->cursorSprite);
+
+        // GM 2024.x network constants
+        case BUILTIN_VAR_NETWORK_SOCKET_TCP:
+            return RValue_makeReal(0.0);
+        case BUILTIN_VAR_NETWORK_SOCKET_UDP:
+            return RValue_makeReal(1.0);
 
         default:
             break;
@@ -10264,6 +10274,39 @@ static GmlBuffer* gmlBufferGet(Runner* runner, int32_t id) {
     GmlBuffer* buf = &runner->gmlBufferPool[id];
     if (!buf->isValid) return nullptr;
     return buf;
+}
+
+// ===[ VM container helpers for non-VM subsystems (network) ]===
+
+int32_t VMCreateDsMap(Runner* runner) {
+    if (runner == nullptr) return -1;
+    DsMapEntry* map = nullptr;
+    arrput(runner->dsMapPool, map);
+    return (int32_t) arrlen(runner->dsMapPool) - 1;
+}
+
+void VMFreeDsMap(Runner* runner, int32_t mapId) {
+    if (runner == nullptr || 0 > mapId || mapId >= (int32_t) arrlen(runner->dsMapPool)) return;
+    DsMapEntry** mapPtr = &runner->dsMapPool[mapId];
+    if (*mapPtr != nullptr) {
+        repeat(shlen(*mapPtr), i) {
+            free((*mapPtr)[i].key);
+            RValue_free(&(*mapPtr)[i].value);
+        }
+        shfree(*mapPtr);
+        *mapPtr = nullptr;
+    }
+}
+
+int32_t VMCreateBufferFromData(Runner* runner, const void* data, size_t size) {
+    if (runner == nullptr || data == nullptr || size == 0 || size > 0x7FFFFFFF) return -1;
+    int32_t id = gmlBufferCreate(runner, (int32_t) size, GML_BUFFER_FIXED, 1);
+    if (id < 0) return -1;
+    GmlBuffer* buf = gmlBufferGet(runner, id);
+    if (buf == nullptr) return -1;
+    memcpy(buf->data, data, size);
+    buf->usedSize = (int32_t) size;
+    return id;
 }
 
 // Aligns position up to the buffer's alignment boundary
@@ -23085,6 +23128,573 @@ static RValue builtin_physics_raycast(VMContext* ctx, RValue* args, int32_t coun
     return RValue_makeArray(hits);
 }
 
+// ===[ GM 2024.x COMPATIBILITY BUILTINS ]===
+// Functions referenced by newer GameMaker games that were missing from this runner.
+// Semantics follow the GM 2024.x documentation.
+
+// --- buffer_peek / buffer_poke ---
+// offset is relative to the start of the buffer; the buffer position is not moved.
+static RValue builtin_buffer_peek(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("buffer_peek", 3, RValue_makeReal(0.0));
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    int32_t offset = RValue_toInt32(args[1]);
+    int32_t dataType = RValue_toInt32(args[2]);
+    GmlBuffer* buf = gmlBufferGet(runner, id);
+    if (buf == nullptr || offset < 0) return RValue_makeReal(0.0);
+
+    RValue result = RValue_makeReal(0.0);
+    const uint8_t* p = buf->data + offset;
+    size_t remaining = (size_t) (buf->size - offset);
+    switch (dataType) {
+        case GML_BUFTYPE_U8:
+        case GML_BUFTYPE_BOOL:
+            if (remaining >= 1) result = RValue_makeReal((GMLReal) p[0]);
+            break;
+        case GML_BUFTYPE_S8:
+            if (remaining >= 1) result = RValue_makeReal((GMLReal) (int8_t) p[0]);
+            break;
+        case GML_BUFTYPE_U16:
+            if (remaining >= 2) result = RValue_makeReal((GMLReal) BinaryUtils_readUint16(p));
+            break;
+        case GML_BUFTYPE_S16:
+            if (remaining >= 2) result = RValue_makeReal((GMLReal) BinaryUtils_readInt16(p));
+            break;
+        case GML_BUFTYPE_U32:
+            if (remaining >= 4) result = RValue_makeReal((GMLReal) BinaryUtils_readUint32(p));
+            break;
+        case GML_BUFTYPE_S32:
+            if (remaining >= 4) result = RValue_makeReal((GMLReal) BinaryUtils_readInt32(p));
+            break;
+        case GML_BUFTYPE_F32:
+            if (remaining >= 4) result = RValue_makeReal(BinaryUtils_readFloat32(p));
+            break;
+        case GML_BUFTYPE_F64:
+            if (remaining >= 8) result = RValue_makeReal(BinaryUtils_readFloat64(p));
+            break;
+        case GML_BUFTYPE_STRING: {
+            size_t len = 0;
+            while (len < remaining && p[len] != '\0') len++;
+            char* str = (char *)safeMalloc(len + 1);
+            memcpy(str, p, len);
+            str[len] = '\0';
+            result = RValue_makeOwnedString(str);
+            break;
+        }
+        default:
+            break;
+    }
+    return result;
+}
+
+static RValue builtin_buffer_poke(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("buffer_poke", 4, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    int32_t offset = RValue_toInt32(args[1]);
+    int32_t dataType = RValue_toInt32(args[2]);
+    RValue value = args[3];
+    GmlBuffer* buf = gmlBufferGet(runner, id);
+    if (buf == nullptr || offset < 0) return RValue_makeUndefined();
+
+    uint8_t* p = buf->data + offset;
+    size_t remaining = (size_t) (buf->size - offset);
+    switch (dataType) {
+        case GML_BUFTYPE_U8:
+        case GML_BUFTYPE_BOOL:
+        case GML_BUFTYPE_S8:
+            if (remaining >= 1) p[0] = (uint8_t) (int8_t) RValue_toInt32(value);
+            break;
+        case GML_BUFTYPE_U16:
+        case GML_BUFTYPE_S16:
+            if (remaining >= 2) BinaryUtils_writeUint16(p, (uint16_t) RValue_toInt32(value));
+            break;
+        case GML_BUFTYPE_U32:
+        case GML_BUFTYPE_S32:
+            if (remaining >= 4) BinaryUtils_writeUint32(p, (uint32_t) RValue_toInt32(value));
+            break;
+        case GML_BUFTYPE_F32:
+            if (remaining >= 4) BinaryUtils_writeFloat32(p, (float) RValue_toReal(value));
+            break;
+        case GML_BUFTYPE_F64:
+            if (remaining >= 8) BinaryUtils_writeFloat64(p, RValue_toReal(value));
+            break;
+        case GML_BUFTYPE_STRING: {
+            const char* s = RValue_toString(value, ctx->runner->dataWin);
+            size_t len = s != nullptr ? strlen(s) : 0;
+            if (remaining >= len + 1) {
+                memcpy(p, s, len);
+                p[len] = '\0';
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return RValue_makeUndefined();
+}
+
+// --- audio_sound_loop* (GM legacy loop state) ---
+static RValue builtin_audio_sound_loop(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    // GM 2024.x keeps the loop flag on the play call; the asset flag is inert for
+    // audio_play_sound(id, vol, loop). Accept and ignore, returning the previous state (false).
+    (void) ctx; (void) args;
+    return RValue_makeBool(false);
+}
+
+static RValue builtin_audio_sound_loop_start(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("audio_sound_loop_start", 2, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    float start = (float) RValue_toReal(args[1]);
+    if (runner->audioSystem != nullptr) AudioSystem_setSoundLoopRange(runner->audioSystem, id, start, start + 0.0f);
+    return RValue_makeUndefined();
+}
+
+static RValue builtin_audio_sound_loop_end(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("audio_sound_loop_end", 2, RValue_makeUndefined());
+    Runner* runner = ctx->runner;
+    int32_t id = RValue_toInt32(args[0]);
+    float end = (float) RValue_toReal(args[1]);
+    if (runner->audioSystem != nullptr) {
+        float start = 0.0f, curEnd = 0.0f;
+        if (!AudioSystem_getSoundLoopRange(runner->audioSystem, id, &start, &curEnd)) start = 0.0f;
+        AudioSystem_setSoundLoopRange(runner->audioSystem, id, start, end);
+    }
+    return RValue_makeUndefined();
+}
+
+// --- ds_list_mark_as_list ---
+static RValue builtin_ds_list_mark_as_list(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    // Butterscotch's ds_list stores RValues directly, so there is no type tag to set.
+    // The call is a no-op that returns undefined (GM returns the list id in newer versions).
+    (void) ctx; (void) args;
+    return RValue_makeUndefined();
+}
+
+// --- load_csv: parse a CSV file into a ds_grid ---
+static int32_t csvParseLine(const char* line, const char** outCols, int32_t maxCols) {
+    int32_t count = 0;
+    const char* p = line;
+    while (count < maxCols) {
+        outCols[count++] = p;
+        // scan to the end of the cell
+        if (*p == '"') {
+            p++;
+            while (*p != '\0') {
+                if (*p == '"') {
+                    if (p[1] == '"') { p += 2; continue; }
+                    p++;
+                    break;
+                }
+                p++;
+            }
+        } else {
+            while (*p != '\0' && *p != ',') p++;
+        }
+        if (*p == ',') {
+            // terminate cell, advance past comma
+            *(char *) (uintptr_t) p = '\0';
+            p++;
+        } else {
+            break;
+        }
+    }
+    return count;
+}
+
+static RValue builtin_load_csv(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("load_csv", 1, RValue_makeUndefined());
+    const char* path = (args[0].type == RVALUE_STRING ? args[0].string : "");
+    Runner* runner = ctx->runner;
+    FileSystem* fs = runner->fileSystem;
+
+    char* content = fs->vtable->readFileText(fs, path);
+    if (content == nullptr) {
+        logWarn("load_csv: could not read '%s'\n", path);
+        return RValue_makeUndefined();
+    }
+
+    // Split into lines (the file is mutable here: we replace \n with '\0')
+    char* lineStart = content;
+    int32_t rowCount = 0;
+    char** lines = nullptr;
+    int32_t lineCap = 64;
+    lines = (char **) safeMalloc((size_t) lineCap * sizeof(char *));
+    while (lineStart != nullptr && *lineStart != '\0') {
+        char* nl = strchr(lineStart, '\n');
+        char* lineEnd = lineStart;
+        if (nl != nullptr) {
+            lineEnd = nl;
+            *nl = '\0';
+        } else {
+            lineEnd = lineStart + strlen(lineStart);
+        }
+        // strip trailing 
+        while (lineEnd > lineStart && (lineEnd[-1] == '\r' || lineEnd[-1] == '\n')) lineEnd--;
+        *lineEnd = '\0';
+        if (rowCount == lineCap) {
+            lineCap *= 2;
+            lines = (char **) safeRealloc(lines, (size_t) lineCap * sizeof(char *));
+        }
+        lines[rowCount++] = lineStart;
+        if (nl == nullptr) break;
+        lineStart = nl + 1;
+    }
+
+    // First pass: count columns
+    int32_t colCount = 0;
+    const char* tmpCols[4096];
+    for (int32_t r = 0; r < rowCount; r++) {
+        int32_t c = csvParseLine(lines[r], tmpCols, 4096);
+        if (c > colCount) colCount = c;
+    }
+
+    int32_t gridId = -1;
+    if (colCount > 0 && rowCount > 0) {
+        // (re)create the ds_grid via the pool
+        DsGrid* grid = nullptr;
+        int32_t poolSize = (int32_t) arrlen(runner->dsGridPool);
+        int32_t reused = -1;
+        for (int32_t i = 0; i < poolSize; i++) {
+            if (runner->dsGridPool[i].freed) { reused = i; break; }
+        }
+        if (reused >= 0) {
+            grid = &runner->dsGridPool[reused];
+            grid->freed = false;
+            grid->width = colCount;
+            grid->height = rowCount;
+            grid->items = (RValue *) safeCalloc((size_t) colCount * (size_t) rowCount, sizeof(RValue));
+            gridId = reused;
+        } else {
+            DsGrid newGrid = {0};
+            newGrid.freed = false;
+            newGrid.width = colCount;
+            newGrid.height = rowCount;
+            newGrid.items = (RValue *) safeCalloc((size_t) colCount * (size_t) rowCount, sizeof(RValue));
+            arrput(runner->dsGridPool, newGrid);
+            gridId = (int32_t) arrlen(runner->dsGridPool) - 1;
+            grid = &runner->dsGridPool[gridId];
+        }
+        // Second pass: fill (csvParseLine mutates the line, so parse fresh copies)
+        for (int32_t r = 0; r < rowCount; r++) {
+            char* copy = safeStrdup(lines[r]);
+            const char* cols[4096];
+            int32_t c = csvParseLine(copy, cols, 4096);
+            for (int32_t x = 0; x < colCount; x++) {
+                const char* cell = (x < c) ? cols[x] : "";
+                // trim surrounding quotes if present
+                size_t len = strlen(cell);
+                if (len >= 2 && cell[0] == '"' && cell[len - 1] == '"') {
+                    cell += 1;
+                    len -= 2;
+                }
+                char* cellStr = (char *) safeMalloc(len + 1);
+                memcpy(cellStr, cell, len);
+                cellStr[len] = '\0';
+                grid->items[r * colCount + x] = RValue_makeOwnedString(cellStr);
+            }
+            free(copy);
+        }
+    }
+
+    free(lines);
+    free(content);
+    if (gridId < 0) return RValue_makeUndefined();
+    return RValue_makeReal((GMLReal) gridId);
+}
+
+// --- string_trim ---
+static RValue builtin_string_trim(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("string_trim", 1, RValue_makeOwnedString(safeStrdup("")));
+    const char* s = RValue_toString(args[0], ctx->runner->dataWin);
+    if (s == nullptr) return RValue_makeOwnedString(safeStrdup(""));
+    size_t start = 0, end = strlen(s);
+    while (start < end && (s[start] == ' ' || s[start] == '\t' || s[start] == '\n' || s[start] == '\r')) start++;
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\n' || s[end - 1] == '\r')) end--;
+    char* out = (char *) safeMalloc(end - start + 1);
+    memcpy(out, s + start, end - start);
+    out[end - start] = '\0';
+    return RValue_makeOwnedString(out);
+}
+
+// --- json_stringify: alias of json_encode ---
+static RValue builtin_json_stringify(VMContext* ctx, RValue* args, int32_t argCount) {
+    return builtin_json_encode(ctx, args, argCount);
+}
+
+// --- array_foreach(array, callback): call callback(element) for each element ---
+static RValue builtin_array_foreach(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("array_foreach", 2, RValue_makeUndefined());
+    if (args[0].type != RVALUE_ARRAY || args[0].array == nullptr) return RValue_makeUndefined();
+    GMLArray* arr = args[0].array;
+    int32_t len = GMLArray_length1D(arr);
+    for (int32_t i = 0; i < len; i++) {
+        RValue* slot = GMLArray_slot(arr, i);
+        RValue callArgs[1];
+        callArgs[0] = RValue_makeIndependent(*slot);
+        VM_callCodeIndex(ctx, RValue_toInt32(args[1]), callArgs, 1);
+        RValue_free(&callArgs[0]);
+    }
+    return RValue_makeUndefined();
+}
+
+// --- method_get_index(name) -> asset index of the named script (or -1) ---
+static RValue builtin_method_get_index(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("method_get_index", 1, RValue_makeReal(-1.0));
+    // Reuse asset_get_index, which resolves objects, scripts, rooms, etc. by name.
+    RValue nameArg = RValue_makeIndependent(args[0]);
+    RValue result = builtin_asset_get_index(ctx, &nameArg, 1);
+    RValue_free(&nameArg);
+    return result;
+}
+
+// --- gpu_get_tex_filter ---
+static RValue builtin_gpu_get_tex_filter(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    // The runner does not track per-texture filter state; report linear (GM default).
+    return RValue_makeReal(1.0);
+}
+
+// --- show_message / show_debug_log ---
+static RValue builtin_show_message(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("show_message", 1, RValue_makeReal(0.0));
+    const char* msg = RValue_toString(args[0], ctx->runner->dataWin);
+    logInfo("show_message: %s\n", msg != nullptr ? msg : "");
+    return RValue_makeReal(0.0); // OK button
+}
+
+static RValue builtin_show_debug_log(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeBool(false);
+}
+
+// --- get_string(prompt, default): no blocking text input on this platform ---
+static RValue builtin_get_string(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("get_string", 1, RValue_makeOwnedString(safeStrdup("")));
+    const char* prompt = RValue_toString(args[0], ctx->runner->dataWin);
+    (void) prompt;
+    if (argCount >= 2) return RValue_makeIndependent(args[1]);
+    return RValue_makeOwnedString(safeStrdup(""));
+}
+
+// --- window_set_showborder / display_reset ---
+static RValue builtin_window_set_showborder(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(0.0);
+}
+
+static RValue builtin_display_reset(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(0.0);
+}
+
+// --- display_mouse_get_x / y ---
+static RValue builtin_display_mouse_get_x(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    Runner* runner = ctx->runner;
+    if (runner == nullptr || runner->mouse == nullptr) return RValue_makeReal(0.0);
+    return RValue_makeReal((GMLReal) runner->mouse->screenX);
+}
+
+static RValue builtin_display_mouse_get_y(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    Runner* runner = ctx->runner;
+    if (runner == nullptr || runner->mouse == nullptr) return RValue_makeReal(0.0);
+    return RValue_makeReal((GMLReal) runner->mouse->screenY);
+}
+
+// --- font_delete ---
+static RValue builtin_font_delete(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(0.0);
+}
+
+// --- file_text_open_append ---
+static RValue builtin_file_text_open_append(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("file_text_open_append", 1, RValue_makeReal(-1.0));
+    const char* path = (args[0].type == RVALUE_STRING ? args[0].string : "");
+    Runner* runner = ctx->runner;
+    FileSystem* fs = runner->fileSystem;
+
+    int32_t slot = findFreeTextFileSlot(runner);
+    if (0 > slot) {
+        logError("Too many open text files!\n");
+        return RValue_makeReal(-1.0);
+    }
+
+    // Preload existing content into the write buffer so the appended text is preserved on close.
+    char* existing = fs->vtable->readFileText(fs, path);
+    char* writeBuffer = safeStrdup(existing != nullptr ? existing : "");
+    free(existing);
+
+    OpenTextFile file = {0};
+    file.content = nullptr;
+    file.writeBuffer = writeBuffer;
+    file.filePath = safeStrdup(path);
+    file.readPos = 0;
+    file.contentLen = 0;
+    file.isWriteMode = true;
+    file.isOpen = true;
+    runner->openTextFiles[slot] = file;
+    return RValue_makeReal((GMLReal) slot);
+}
+
+// --- surface_save / screen_save ---
+static bool saveSurfaceAsPng(Runner* runner, int32_t surfaceId, const char* filename) {
+    if (runner->renderer == nullptr || runner->renderer->vtable->surfaceGetPixels == nullptr) return false;
+    if (!Renderer_surfaceExists(runner->renderer, surfaceId)) return false;
+    int32_t w = (int32_t) Renderer_getSurfaceWidth(runner->renderer, surfaceId);
+    int32_t h = (int32_t) Renderer_getSurfaceHeight(runner->renderer, surfaceId);
+    if (w <= 0 || h <= 0) return false;
+    int32_t bytes = w * h * 4;
+    int32_t bufId = gmlBufferCreate(runner, bytes, GML_BUFFER_GROW, 1);
+    if (bufId < 0) return false;
+    GmlBuffer* buf = gmlBufferGet(runner, bufId);
+    if (buf == nullptr) return false;
+    bool ok = runner->renderer->vtable->surfaceGetPixels(runner->renderer, surfaceId, buf->data);
+    if (ok) {
+        ok = stbi_write_png(filename, w, h, 4, buf->data, w * 4) > 0;
+        if (ok) logInfo("surface_save: %s (%dx%d)\n", filename, w, h);
+    }
+    // release the temp buffer
+    if (bufId >= 0 && bufId < (int32_t) arrlen(runner->gmlBufferPool)) {
+        free(runner->gmlBufferPool[bufId].data);
+        runner->gmlBufferPool[bufId].isValid = false;
+    }
+    return ok;
+}
+
+static RValue builtin_surface_save(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("surface_save", 2, RValue_makeReal(-1.0));
+    const char* filename = (args[0].type == RVALUE_STRING ? args[0].string : "");
+    int32_t surfaceId = RValue_toInt32(args[1]);
+    Runner* runner = ctx->runner;
+    if (saveSurfaceAsPng(runner, surfaceId, filename)) return RValue_makeReal(0.0);
+    return RValue_makeReal(-1.0);
+}
+
+static RValue builtin_screen_save(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("screen_save", 1, RValue_makeReal(-1.0));
+    const char* filename = (args[0].type == RVALUE_STRING ? args[0].string : "");
+    // Capture the application surface if it exists (the visible screen).
+    Runner* runner = ctx->runner;
+    int32_t appSurface = 0;
+    if (runner != nullptr && runner->renderer != nullptr) {
+        appSurface = runner->renderer->vtable->ensureApplicationSurface(runner->renderer, 0, 0);
+    }
+    if (appSurface > 0 && saveSurfaceAsPng(runner, appSurface, filename)) return RValue_makeReal(0.0);
+    return RValue_makeReal(-1.0);
+}
+
+// --- gamepad_*_sdl (sdl_gamepad extension -> standard GM gamepad) ---
+static RValue builtin_gamepad_button_check_sdl(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return builtin_gamepad_button_check(ctx, args, argCount);
+}
+static RValue builtin_gamepad_button_check_pressed_sdl(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return builtin_gamepad_button_check_pressed(ctx, args, argCount);
+}
+static RValue builtin_gamepad_button_check_released_sdl(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return builtin_gamepad_button_check_released(ctx, args, argCount);
+}
+static RValue builtin_gamepad_button_value_sdl(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return builtin_gamepad_button_value(ctx, args, argCount);
+}
+static RValue builtin_gamepad_axis_value_sdl(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return builtin_gamepad_axis_value(ctx, args, argCount);
+}
+static RValue builtin_gamepad_is_connected_sdl(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    Runner* runner = ctx->runner;
+    if (runner == NULL || runner->gamepads == NULL) return RValue_makeBool(false);
+    return RValue_makeBool(RunnerGamepad_isConnected(runner->gamepads, 0));
+}
+static RValue builtin_gamepad_get_description_sdl(VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    Runner* runner = ctx->runner;
+    if (runner == NULL || runner->gamepads == NULL) return RValue_makeOwnedString(safeStrdup(""));
+    return RValue_makeOwnedString(safeStrdup(RunnerGamepad_getDescription(runner->gamepads, 0)));
+}
+static RValue builtin_gamepad_is_supported_sdl(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeBool(true);
+}
+static RValue builtin_gamepad_init_sdl(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(1.0);
+}
+static RValue builtin_gamepad_update_sdl(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(1.0);
+}
+static RValue builtin_gamepad_quit_sdl(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(0.0);
+}
+static RValue builtin_gamepad_set_colour_sdl(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(1.0);
+}
+static RValue builtin_gamepad_set_vibration_sdl(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(1.0);
+}
+static RValue builtin_gamepad_get_power_level_sdl(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(3.0); // gp_plugged
+}
+static RValue builtin_gamepad_get_connection_type_sdl(MAYBE_UNUSED VMContext* ctx, MAYBE_UNUSED RValue* args, MAYBE_UNUSED int32_t argCount) {
+    return RValue_makeReal(1.0); // gp_cable
+}
+
+// --- network_* (GM 2024.x async network API) ---
+static RValue builtin_network_create_server(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("network_create_server", 2, RValue_makeReal(-1.0));
+    (void) ctx;
+    int32_t port = RValue_toInt32(args[0]);
+    int32_t maxConn = argCount >= 3 ? RValue_toInt32(args[2]) : 1;
+    // GM 2024.x signature: network_create_server(port, maxConnections); the first arg
+    // in some builds is a socket-type flag. Accept both 2- and 3-arg forms.
+    if (argCount >= 3) {
+        // (type, port, maxConnections) form
+        port = RValue_toInt32(args[1]);
+        maxConn = RValue_toInt32(args[2]);
+    }
+    int32_t id = RunnerNetwork_createServer(port, maxConn);
+    return RValue_makeReal((GMLReal) id);
+}
+
+static RValue builtin_network_create_socket(MAYBE_UNUSED VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    int32_t type = RValue_toInt32(args[0]);
+    int32_t id = RunnerNetwork_createSocket(type != 0);
+    return RValue_makeReal((GMLReal) id);
+}
+
+static RValue builtin_network_connect_async(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("network_connect_async", 3, RValue_makeReal(-1.0));
+    (void) ctx;
+    int32_t socket = RValue_toInt32(args[0]);
+    const char* host = (args[1].type == RVALUE_STRING ? args[1].string : "");
+    int32_t port = RValue_toInt32(args[2]);
+    int32_t rc = RunnerNetwork_connectAsync(socket, host, port);
+    return RValue_makeReal(rc == 0 ? 0.0 : -1.0);
+}
+
+static RValue builtin_network_send_packet(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("network_send_packet", 3, RValue_makeReal(-1.0));
+    Runner* runner = ctx->runner;
+    int32_t socket = RValue_toInt32(args[0]);
+    GmlBuffer* buf = gmlBufferGet(runner, RValue_toInt32(args[1]));
+    if (buf == nullptr) return RValue_makeReal(-1.0);
+    int32_t len = argCount >= 3 ? RValue_toInt32(args[2]) : buf->size;
+    if (len > buf->size) len = buf->size;
+    if (len <= 0) return RValue_makeReal(-1.0);
+    int32_t sent = RunnerNetwork_sendPacket(socket, buf->data, (size_t) len);
+    return RValue_makeReal((GMLReal) sent);
+}
+
+static RValue builtin_network_send_udp_raw(VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("network_send_udp_raw", 4, RValue_makeReal(-1.0));
+    Runner* runner = ctx->runner;
+    int32_t socket = RValue_toInt32(args[0]);
+    const char* host = (args[1].type == RVALUE_STRING ? args[1].string : "");
+    int32_t port = RValue_toInt32(args[2]);
+    GmlBuffer* buf = gmlBufferGet(runner, RValue_toInt32(args[3]));
+    if (buf == nullptr) return RValue_makeReal(-1.0);
+    int32_t sent = RunnerNetwork_sendUdpRaw(socket, host, port, buf->data, buf->size);
+    return RValue_makeReal((GMLReal) sent);
+}
+
+static RValue builtin_network_destroy(MAYBE_UNUSED VMContext* ctx, RValue* args, MAYBE_UNUSED int32_t argCount) {
+    REQUIRE_ARGC_AT_LEAST("network_destroy", 1, RValue_makeReal(-1.0));
+    int32_t rc = RunnerNetwork_destroy(RValue_toInt32(args[0]));
+    return RValue_makeReal((GMLReal) rc);
+}
+
 // ===[ REGISTRATION ]===
 
 void VMBuiltins_registerAll(VMContext* ctx) {
@@ -24455,4 +25065,50 @@ void VMBuiltins_registerAll(VMContext* ctx) {
     VM_registerBuiltin(ctx, "video_get_status", builtin_video_get_status);
     VM_registerBuiltin(ctx, "video_get_duration", builtin_video_get_duration);
     VM_registerBuiltin(ctx, "video_get_position", builtin_video_get_position);
+
+    // === GM 2024.x compatibility ===
+    VM_registerBuiltin(ctx, "buffer_peek", builtin_buffer_peek);
+    VM_registerBuiltin(ctx, "buffer_poke", builtin_buffer_poke);
+    VM_registerBuiltin(ctx, "audio_sound_loop", builtin_audio_sound_loop);
+    VM_registerBuiltin(ctx, "audio_sound_loop_start", builtin_audio_sound_loop_start);
+    VM_registerBuiltin(ctx, "audio_sound_loop_end", builtin_audio_sound_loop_end);
+    VM_registerBuiltin(ctx, "ds_list_mark_as_list", builtin_ds_list_mark_as_list);
+    VM_registerBuiltin(ctx, "load_csv", builtin_load_csv);
+    VM_registerBuiltin(ctx, "string_trim", builtin_string_trim);
+    VM_registerBuiltin(ctx, "json_stringify", builtin_json_stringify);
+    VM_registerBuiltin(ctx, "array_foreach", builtin_array_foreach);
+    VM_registerBuiltin(ctx, "method_get_index", builtin_method_get_index);
+    VM_registerBuiltin(ctx, "gpu_get_tex_filter", builtin_gpu_get_tex_filter);
+    VM_registerBuiltin(ctx, "show_message", builtin_show_message);
+    VM_registerBuiltin(ctx, "show_debug_log", builtin_show_debug_log);
+    VM_registerBuiltin(ctx, "get_string", builtin_get_string);
+    VM_registerBuiltin(ctx, "window_set_showborder", builtin_window_set_showborder);
+    VM_registerBuiltin(ctx, "display_reset", builtin_display_reset);
+    VM_registerBuiltin(ctx, "display_mouse_get_x", builtin_display_mouse_get_x);
+    VM_registerBuiltin(ctx, "display_mouse_get_y", builtin_display_mouse_get_y);
+    VM_registerBuiltin(ctx, "font_delete", builtin_font_delete);
+    VM_registerBuiltin(ctx, "file_text_open_append", builtin_file_text_open_append);
+    VM_registerBuiltin(ctx, "surface_save", builtin_surface_save);
+    VM_registerBuiltin(ctx, "screen_save", builtin_screen_save);
+    VM_registerBuiltin(ctx, "gamepad_button_check_sdl", builtin_gamepad_button_check_sdl);
+    VM_registerBuiltin(ctx, "gamepad_button_check_pressed_sdl", builtin_gamepad_button_check_pressed_sdl);
+    VM_registerBuiltin(ctx, "gamepad_button_check_released_sdl", builtin_gamepad_button_check_released_sdl);
+    VM_registerBuiltin(ctx, "gamepad_button_value_sdl", builtin_gamepad_button_value_sdl);
+    VM_registerBuiltin(ctx, "gamepad_axis_value_sdl", builtin_gamepad_axis_value_sdl);
+    VM_registerBuiltin(ctx, "gamepad_is_connected_sdl", builtin_gamepad_is_connected_sdl);
+    VM_registerBuiltin(ctx, "gamepad_get_description_sdl", builtin_gamepad_get_description_sdl);
+    VM_registerBuiltin(ctx, "gamepad_is_supported_sdl", builtin_gamepad_is_supported_sdl);
+    VM_registerBuiltin(ctx, "gamepad_init_sdl", builtin_gamepad_init_sdl);
+    VM_registerBuiltin(ctx, "gamepad_update_sdl", builtin_gamepad_update_sdl);
+    VM_registerBuiltin(ctx, "gamepad_quit_sdl", builtin_gamepad_quit_sdl);
+    VM_registerBuiltin(ctx, "gamepad_set_colour_sdl", builtin_gamepad_set_colour_sdl);
+    VM_registerBuiltin(ctx, "gamepad_set_vibration_sdl", builtin_gamepad_set_vibration_sdl);
+    VM_registerBuiltin(ctx, "gamepad_get_power_level_sdl", builtin_gamepad_get_power_level_sdl);
+    VM_registerBuiltin(ctx, "gamepad_get_connection_type_sdl", builtin_gamepad_get_connection_type_sdl);
+    VM_registerBuiltin(ctx, "network_create_server", builtin_network_create_server);
+    VM_registerBuiltin(ctx, "network_create_socket", builtin_network_create_socket);
+    VM_registerBuiltin(ctx, "network_connect_async", builtin_network_connect_async);
+    VM_registerBuiltin(ctx, "network_send_packet", builtin_network_send_packet);
+    VM_registerBuiltin(ctx, "network_send_udp_raw", builtin_network_send_udp_raw);
+    VM_registerBuiltin(ctx, "network_destroy", builtin_network_destroy);
 }

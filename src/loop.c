@@ -30,6 +30,7 @@
 #endif
 
 #include "runner_keyboard.h"
+#include "runner_network.h"
 #include "runner.h"
 #include "input_recording.h"
 #include "quicksave.h"
@@ -1062,6 +1063,7 @@ int loop(CommandLineArgs args, const char *argv0) {
         uint64_t lastFrameTime = nowNanos();
         uint64_t lastFrameStartTime = lastFrameTime; // for delta_time
         bool shouldWindowClose = false;
+        RunnerNetwork_init();
         while (true) {
             if (runner->shouldExit || shouldWindowClose) {
                 actuallyShuttingDown = true;
@@ -1081,6 +1083,7 @@ int loop(CommandLineArgs args, const char *argv0) {
             RunnerKeyboard_beginFrame(runner->keyboard);
             RunnerGamepad_beginFrame(runner->gamepads);
             RunnerMouse_beginFrame(runner->mouse);
+            RunnerNetwork_pump(runner);
             if (platformHandleEvents()) {
                 shouldWindowClose = true;
                 continue;
@@ -1527,6 +1530,7 @@ int loop(CommandLineArgs args, const char *argv0) {
 
         Runner_free(runner);
         OverlayFileSystem_destroy(overlayFs);
+        RunnerNetwork_shutdown();
 #ifdef ENABLE_VM_OPCODE_PROFILER
         VM_printOpcodeProfilerReport(vm);
 #endif

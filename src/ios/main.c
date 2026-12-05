@@ -1,13 +1,103 @@
 #include <loop.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <signal.h>
+#include <execinfo.h>
+#include <pthread.h>
+#include <time.h>
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 
 #include "log.h"
+
+// ---------------------------------------------------------------------------
+// File-based debug log. Written to the app's Documents folder (exposed in the
+// Files app via UIFileSharingEnabled), so on-device diagnostics can be pulled
+// without a Mac/Xcode. A signal handler dumps a backtrace here on a hard
+// crash, and a heartbeat thread records liveness so a watchdog-kill (a hang
+// that iOS force-terminates) can be located.
+// ---------------------------------------------------------------------------
+static FILE* g_debugLog = NULL;
+static pthread_mutex_t g_logMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static const char* nowStr(char* buf, size_t n) {
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    strftime(buf, n, "%H:%M:%S", &tm);
+    return buf;
+}
+
+static void dbgLog(const char* fmt, ...) {
+    va_list va;
+    va_start(va, fmt);
+    vfprintf(stderr, fmt, va);   // console / Xcode
+    va_end(va);
+    if (g_debugLog) {
+        pthread_mutex_lock(&g_logMutex);
+        char ts[16];
+        fprintf(g_debugLog, "[%s] ", nowStr(ts, sizeof(ts)));
+        va_start(va, fmt);
+        vfprintf(g_debugLog, fmt, va);
+        va_end(va);
+        fflush(g_debugLog);
+        pthread_mutex_unlock(&g_logMutex);
+    }
+}
+
+static void openDebugLog(void) {
+    const char* documents = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS);
+    if (!documents) return;
+    char path[1200];
+    snprintf(path, sizeof(path), "%sMMXVN_debug.log", documents);
+    g_debugLog = fopen(path, "a");
+    if (!g_debugLog) return;
+    char ts[32];
+    fprintf(g_debugLog, "\n===== SESSION START %s =====\n", nowStr(ts, sizeof(ts)));
+    fflush(g_debugLog);
+}
+
+// On a fatal signal: dump a backtrace to the log, then re-raise so a normal
+// crash is still produced.
+static void crashHandler(int sig) {
+    char ts[32];
+    if (g_debugLog) {
+        pthread_mutex_lock(&g_logMutex);
+        fprintf(g_debugLog, "\n*** FATAL signal %d at %s — backtrace: ***\n", sig, nowStr(ts, sizeof(ts)));
+        void* frames[64];
+        int n = backtrace(frames, 64);
+        backtrace_symbols_fd(frames, n, fileno(g_debugLog));
+        fflush(g_debugLog);
+        pthread_mutex_unlock(&g_logMutex);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void installCrashHandlers(void) {
+    signal(SIGSEGV, crashHandler);
+    signal(SIGABRT, crashHandler);
+    signal(SIGBUS,  crashHandler);
+    signal(SIGILL,  crashHandler);
+    signal(SIGTRAP, crashHandler);
+    signal(SIGFPE,  crashHandler);
+}
+
+// Liveness probe: if the app is force-killed (watchdog), the last heartbeat +
+// the last init line bracket exactly where it stopped.
+static void* heartbeatThread(void* arg) {
+    (void)arg;
+    for (int tick = 0; tick < 7200; tick++) {   // up to 2 hours
+        sleep(1);
+        if (tick % 5 == 0) dbgLog("hb alive tick=%d\n", tick);
+    }
+    return NULL;
+}
 
 void platformLog(const logType type, const char *format, va_list va) {
     const char* textPrefix = "";
@@ -18,13 +108,43 @@ void platformLog(const logType type, const char *format, va_list va) {
         case LOG_TYPE_DEBUG:   textPrefix = "Debug: "; break;
     }
     fputs(textPrefix, stderr);
-    vfprintf(stderr, format, va);
+    {
+        va_list v; va_copy(v, va);
+        vfprintf(stderr, format, v);
+        va_end(v);
+    }
+    if (g_debugLog) {
+        pthread_mutex_lock(&g_logMutex);
+        fprintf(g_debugLog, "%s", textPrefix);
+        va_list v; va_copy(v, va);
+        vfprintf(g_debugLog, format, v);
+        va_end(v);
+        fflush(g_debugLog);
+        pthread_mutex_unlock(&g_logMutex);
+    }
 }
 
 int main(int argc, char* argv[]) {
     (void)argc;
     setbuf(stdout, NULL);
     setbuf(stderr, NULL);
+
+    installCrashHandlers();
+
+    // Ensure the Documents folder exists, then open the debug log (so even the
+    // earliest failure is captured).
+    const char* documents = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS);
+    if (documents) {
+        mkdir(documents, 0755);
+    }
+    openDebugLog();
+    dbgLog("main: started\n");
+
+    // Heartbeat thread (detects hangs / watchdog kills)
+    pthread_t hb;
+    if (pthread_create(&hb, NULL, heartbeatThread, NULL) == 0) {
+        pthread_detach(hb);
+    }
 
     // Hide the home indicator and require a second swipe for system gestures, so swiping on the D-pad doesn't leave the game
     SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2");
@@ -40,6 +160,7 @@ int main(int argc, char* argv[]) {
     static char dataWinPath[2048];
     {
         const char* base = SDL_GetBasePath(); // trailing slash
+        dbgLog("main: SDL_GetBasePath() = %s\n", base ? base : "(null)");
         const char* candidates[] = {
             "%s",                      // bundle root
             "%sResources/",
@@ -52,6 +173,8 @@ int main(int argc, char* argv[]) {
             snprintf(dir, sizeof(dir), candidates[i], base);
             char candidate[1100];
             snprintf(candidate, sizeof(candidate), "%sdata.win", dir);
+            dbgLog("main: trying data.win at %s -> %s\n", candidate,
+                   access(candidate, F_OK) == 0 ? "FOUND" : "no");
             if (access(candidate, F_OK) == 0) {
                 snprintf(dataWinPath, sizeof(dataWinPath), "%sdata.win", dir);
                 found = true;
@@ -67,13 +190,14 @@ int main(int argc, char* argv[]) {
 
     // Saves go to the app's Documents folder, which is exposed in the Files app so saves can be copied to/from a PC
     static char saveFolder[1024];
-    const char* documents = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS);
     if (documents == NULL) {
         logError("Could not resolve the Documents folder: %s\n", SDL_GetError());
         return 1;
     }
     snprintf(saveFolder, sizeof(saveFolder), "%s", documents);
     mkdir(saveFolder, 0755);
+
+    dbgLog("main: calling loop() dataWinPath=%s saveFolder=%s\n", dataWinPath, saveFolder);
 
     CommandLineArgs args = {0};
 
@@ -91,6 +215,7 @@ int main(int argc, char* argv[]) {
     args.saveFolder = saveFolder;
 
     int ret = loop(args, argv[0]);
+    dbgLog("main: loop() returned %d\n", ret);
     freeCommandLineArgs(&args);
     return ret;
 }

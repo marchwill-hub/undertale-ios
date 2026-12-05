@@ -65,6 +65,11 @@ struct AudioSystem {
     float listenerX, listenerY, listenerZ;
     AudioGroupGain* groupGains;
     uint32_t groupGainCount;
+    // Per-sound loop range in seconds (GM audio_sound_loop_start/end). -1 = unset.
+    // Optional: backends that support custom loop ranges allocate and fill these in init.
+    float* soundLoopStart;
+    float* soundLoopEnd;
+    uint32_t soundLoopCount;
 };
 
 static inline int32_t AudioSystem_soundGroup(const AudioSystem* audio, int32_t soundIndex) {
@@ -124,6 +129,28 @@ static inline bool AudioSystem_updateGroupGains(AudioSystem* audio, float deltaT
         changed = true;
     }
     return changed;
+}
+
+// ===[ Per-sound loop range (GM audio_sound_loop_start / audio_sound_loop_end) ]===
+
+// Set the loop range for a sound, in seconds. startSec < 0 clears the range.
+static inline void AudioSystem_setSoundLoopRange(AudioSystem* audio, int32_t soundIndex, float startSec, float endSec) {
+    if (audio == nullptr || audio->soundLoopStart == nullptr) return;
+    if (soundIndex < 0 || (uint32_t)soundIndex >= audio->soundLoopCount) return;
+    audio->soundLoopStart[soundIndex] = startSec;
+    audio->soundLoopEnd[soundIndex] = (startSec < 0) ? -1.0f : endSec;
+}
+
+// Returns true if a loop range is set for the sound.
+static inline bool AudioSystem_getSoundLoopRange(const AudioSystem* audio, int32_t soundIndex, float* outStartSec, float* outEndSec) {
+    if (audio == nullptr || audio->soundLoopStart == nullptr) return false;
+    if (soundIndex < 0 || (uint32_t)soundIndex >= audio->soundLoopCount) return false;
+    float start = audio->soundLoopStart[soundIndex];
+    float end = audio->soundLoopEnd[soundIndex];
+    if (start < 0 || end <= start) return false;
+    if (outStartSec != nullptr) *outStartSec = start;
+    if (outEndSec != nullptr) *outEndSec = end;
+    return true;
 }
 
 #endif /* _BS_AUDIO_SYSTEM_H_ */

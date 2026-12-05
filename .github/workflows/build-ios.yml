@@ -1,0 +1,157 @@
+# build-ios.yml
+# Builds Mega Man X: Viral Nightmare (MMXVN 2.12) as a fakesigned iOS .app/IPA
+# using Butterscotch (this repo) + SDL3, targeting the iOS 27 SDK so the app
+# opens full-display on the iPhone Duo.
+
+name: Build MMXVN iOS
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: MMXViralNightmare
+  SDL_TAG: release-3.4.16
+
+jobs:
+  build:
+    name: Build iOS app
+    runs-on: xcode-27
+    steps:
+      - name: Verify iOS 27 SDK (iPhone Duo full-display requirement)
+        run: |
+          xcodebuild -version
+          SDKS_DIR="$(xcode-select -p)/Platforms/iPhoneOS.platform/Developer/SDKs"
+          echo "SDKs present:"
+          ls "$SDKS_DIR"
+          if ls "$SDKS_DIR" | grep -q '^iPhoneOS27'; then
+            echo "iOS 27 SDK present: app will open full-display on iPhone Duo"
+          else
+            echo "::error::iPhoneOS27 SDK not found on this runner. The full-display build requires xcode-27."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Clone SDL3
+        run: |
+          mkdir -p ../deps
+          git clone --depth 1 --branch $SDL_TAG https://github.com/libsdl-org/SDL.git ../deps/SDL
+          echo "SDL3 cloned:"
+          ls ../deps/SDL | head
+
+      - name: Download game files
+        run: |
+          set -e
+          curl -sSL --retry 3 -o /tmp/mmxvn.zip \
+            "https://github.com/Nooraldeen23/MMXVN-Tag-Team-Coop/releases/download/beta-coop-2026-10-16/MMXVN-2.12-Tag-Team-Coop-Beta.zip"
+          mkdir -p game
+          unzip -q /tmp/mmxvn.zip -d game/
+          echo "=== game files ==="
+          ls -la game/MMXVN-Tag-Team-Coop/
+          du -sh game/MMXVN-Tag-Team-Coop/
+
+      - name: Configure CMake
+        run: |
+          cmake -B build-ios -G Xcode -DPLATFORM=ios \
+            -DSDL3_SOURCE_DIR="$GITHUB_WORKSPACE/../deps/SDL" \
+            -DGAME_DIR="$GITHUB_WORKSPACE/game/MMXVN-Tag-Team-Coop" \
+            -DIOS_APP_NAME="MMX Viral Nightmare" \
+            -DIOS_BUNDLE_ID=com.marchwill.mmxvn \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: List schemes
+        run: xcodebuild -list -project build-ios/butterscotch.xcodeproj
+
+      - name: Build
+        run: |
+          xcodebuild -project build-ios/butterscotch.xcodeproj -scheme butterscotch -configuration Release \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            build > build.log 2>&1 || { echo "BUILD FAILED"; tail -120 build.log; exit 1; }
+          echo "=== compile errors (if any) ==="
+          grep -E "error:" build.log | head -40 || echo "(none)"
+          echo "=== BUILD OK ==="
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: warn
+
+      - name: Locate + inspect bundle
+        id: locate
+        run: |
+          APP=$(find build-ios -name "butterscotch.app" -type d | head -1)
+          if [ -z "$APP" ]; then echo "::error::app not found"; find build-ios -name "*.app"; exit 1; fi
+          echo "app_path=$APP" >> "$GITHUB_OUTPUT"
+          echo "=== bundle root ==="
+          ls -la "$APP"
+          echo "=== data.win ==="
+          find "$APP" -name "data.win"
+          echo "=== .dat/.ogg ==="
+          find "$APP" \( -name "*.dat" -o -name "*.ogg" \)
+          echo "=== Info.plist (key fields) ==="
+          for k in DTSDKName DTXcode UIRequiresFullScreen CFBundleDisplayName CFBundleExecutable; do
+            printf "%s: " "$k"
+            /usr/libexec/PlistBuddy -c "Print :$k" "$APP/Info.plist" 2>/dev/null || echo "(n/a)"
+          done
+
+      - name: Install ldid
+        run: |
+          if command -v ldid >/dev/null 2>&1; then
+            echo "ldid already present"
+          else
+            brew install ldid
+          fi
+          ldid --version 2>&1 || true
+
+      - name: Fakesign
+        run: |
+          APP="${{ steps.locate.outputs.app_path }}"
+          find "$APP" -type d -path '*/Frameworks/*.framework' -exec ldid -S {} \;
+          ldid -S "$APP"
+          echo "=== signature ==="
+          codesign -dv "$APP" 2>&1 | head -12 || true
+
+      - name: Package IPA
+        run: |
+          APP="${{ steps.locate.outputs.app_path }}"
+          rm -rf Payload && mkdir -p Payload
+          cp -R "$APP" Payload/
+          cd Payload
+          mv butterscotch.app $APP_NAME.app
+          zip -q -r ../$APP_NAME.ipa . -x "._*" -x ".DS_Store" -x "__MACOSX"
+          cd ..
+          echo "=== verify IPA ==="
+          python3 - "$APP_NAME.ipa" "$APP_NAME" <<'PYEOF'
+          import sys, zipfile, plistlib
+          ipa, app = sys.argv[1], sys.argv[2]
+          z = zipfile.ZipFile(ipa)
+          names = z.namelist()
+          plist = [n for n in names if n.endswith("Info.plist")][0]
+          p = plistlib.loads(z.read(plist))
+          print("DTSDKName:", p.get("DTSDKName"))
+          print("DTXcode:", p.get("DTXcode"))
+          print("UIRequiresFullScreen:", p.get("UIRequiresFullScreen"))
+          print("CFBundleDisplayName:", p.get("CFBundleDisplayName"))
+          print("CFBundleExecutable:", p.get("CFBundleExecutable"))
+          print("has data.win:", any("data.win" in n for n in names))
+          print("dat files:", [n for n in names if n.endswith(".dat")])
+          print("ogg files:", [n for n in names if n.endswith(".ogg")])
+          print("total entries:", len(names))
+          PYEOF
+          ls -la $APP_NAME.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: $APP_NAME
+          path: $APP_NAME.ipa
+          if-no-files-found: error

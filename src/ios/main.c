@@ -69,9 +69,15 @@ static void crashHandler(int sig) {
     if (g_debugLog) {
         pthread_mutex_lock(&g_logMutex);
         fprintf(g_debugLog, "\n*** FATAL signal %d at %s — backtrace: ***\n", sig, nowStr(ts, sizeof(ts)));
-        void* frames[64];
-        int n = backtrace(frames, 64);
-        backtrace_symbols_fd(frames, n, fileno(g_debugLog));
+        void* frames[128];
+        int n = backtrace(frames, 128);
+        char** syms = backtrace_symbols(frames, n);
+        if (syms) {
+            for (int i = 0; i < n; i++) fprintf(g_debugLog, "  #%d %s\n", i, syms[i]);
+            free(syms);
+        } else {
+            fprintf(g_debugLog, "  (backtrace_symbols failed; %d frames)\n", n);
+        }
         fflush(g_debugLog);
         pthread_mutex_unlock(&g_logMutex);
     }
@@ -79,13 +85,16 @@ static void crashHandler(int sig) {
     raise(sig);
 }
 
-static void installCrashHandlers(void) {
+// Installed AFTER Butterscotch's own handler (called from loop.c) so this runs
+// last on a fatal signal and gets to dump the backtrace first.
+void iosInstallCrashHandlers(void) {
     signal(SIGSEGV, crashHandler);
     signal(SIGABRT, crashHandler);
     signal(SIGBUS,  crashHandler);
     signal(SIGILL,  crashHandler);
     signal(SIGTRAP, crashHandler);
     signal(SIGFPE,  crashHandler);
+    signal(SIGSYS,  crashHandler);
 }
 
 // Liveness probe: if the app is force-killed (watchdog), the last heartbeat +
@@ -129,7 +138,7 @@ int main(int argc, char* argv[]) {
     setbuf(stdout, NULL);
     setbuf(stderr, NULL);
 
-    installCrashHandlers();
+    iosInstallCrashHandlers();
 
     // Ensure the Documents folder exists, then open the debug log (so even the
     // earliest failure is captured).

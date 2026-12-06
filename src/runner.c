@@ -511,6 +511,8 @@ static bool eventUsesPerObjectDispatch(int32_t eventType) {
 void Runner_executeEventForAll(Runner* runner, int32_t eventType, int32_t eventSubtype) {
     int32_t slot = EventSlotMap_lookup(&runner->eventSlotMap, eventType, eventSubtype);
     if (slot == -1) return;
+    // iOS debug: log each instance for Game Start / Room Start events
+    bool iosDbgEvt = (eventType == EVENT_OTHER) && (eventSubtype == OTHER_GAME_START || eventSubtype == OTHER_ROOM_START);
 
     // We always snapshot the iteration list before dispatching so instances spawned during this phase do NOT fire the current event.
     Instance** scratch = runner->eventDispatchInstances;
@@ -538,6 +540,7 @@ void Runner_executeEventForAll(Runner* runner, int32_t eventType, int32_t eventS
         repeat(snapshotCount, i) {
             Instance* inst = scratch[i];
             if (!inst->active) continue;
+            if (iosDbgEvt) logInfo("iOS: evt %s: obj=%d inst=%d\n", eventSubtype == OTHER_GAME_START ? "GS" : "RS", inst->objectIndex, (int)inst->instanceId);
             Runner_executeEvent(runner, inst, eventType, eventSubtype);
         }
         }
@@ -557,6 +560,7 @@ void Runner_executeEventForAll(Runner* runner, int32_t eventType, int32_t eventS
         int32_t ownerObjectIndex = -1;
         int32_t codeId = ResolvedEventTable_lookup(&runner->eventTable, inst->objectIndex, slot, &ownerObjectIndex);
         if (0 > codeId) continue;
+        if (iosDbgEvt) logInfo("iOS: evt %s: obj=%d inst=%d code=%d\n", eventSubtype == OTHER_GAME_START ? "GS" : "RS", inst->objectIndex, (int)inst->instanceId, codeId);
         Runner_executeResolvedEvent(runner, inst, eventType, eventSubtype, codeId, ownerObjectIndex);
     }
 }
@@ -3017,14 +3021,20 @@ void Runner_initFirstRoom(Runner* runner) {
     runner->vmContext->currentInstance = nullptr;
 
     // Initialize the first room
+    logInfo("iOS: PHASE >> initRoom (room=%d name=%s)\n", firstRoomIndex, dataWin->room.rooms[firstRoomIndex].name);
     initRoom(runner, firstRoomIndex);
+    logInfo("iOS: PHASE << initRoom done (%d instances)\n", (int)arrlen(runner->instances));
 
     // Fire Game Start for all instances
+    logInfo("iOS: PHASE >> Game Start events\n");
     Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_GAME_START);
     runner->gameStartFired = true;
+    logInfo("iOS: PHASE << Game Start events done\n");
 
     // Fire Room Start for all instances
+    logInfo("iOS: PHASE >> Room Start events\n");
     Runner_executeEventForAll(runner, EVENT_OTHER, OTHER_ROOM_START);
+    logInfo("iOS: PHASE << Room Start events done\n");
 }
 
 // ===[ Collision Event Dispatch ]===

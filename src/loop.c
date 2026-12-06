@@ -16,6 +16,9 @@
 #endif
 #ifdef __APPLE__
 #include <mach/mach.h>
+// Declared in the iOS main.c; called from loop.c after Butterscotch installs its
+// own signal handler so our on-device backtrace logger runs last on a crash.
+void iosInstallCrashHandlers(void);
 #endif
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -1055,6 +1058,9 @@ int loop(CommandLineArgs args, const char *argv0) {
         p.value = prev;
         hmputs(previousSignalActions, p2);
 #endif
+        // iOS debug: reinstall our crash handler AFTER Butterscotch's so it runs
+        // last on a fatal signal and dumps a backtrace to the on-device log file.
+        iosInstallCrashHandlers();
 
         // Initialize the first room and fire Game Start / Room Start events
         Runner_initFirstRoom(runner);

@@ -62,6 +62,7 @@ jobs:
             -DGAME_DIR="$GITHUB_WORKSPACE/game/MMXVN-Tag-Team-Coop" \
             -DIOS_APP_NAME="MMX Viral Nightmare" \
             -DIOS_BUNDLE_ID=com.marchwill.mmxvn \
+            -DIOS_ICON="$GITHUB_WORKSPACE/src/ios/AppIcon.png" \
             -DCMAKE_BUILD_TYPE=Release
 
       - name: List schemes

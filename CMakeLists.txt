@@ -672,7 +672,8 @@ if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "swi
 
         file(GLOB GAME_MUSIC "${GAME_DIR}/*.ogg")
         file(GLOB GAME_DATS "${GAME_DIR}/*.dat")
-        set(GAME_FILES "${GAME_DIR}/data.win" ${GAME_MUSIC} ${GAME_DATS})
+        file(GLOB GAME_CSV "${GAME_DIR}/*.csv")
+        set(GAME_FILES "${GAME_DIR}/data.win" ${GAME_MUSIC} ${GAME_DATS} ${GAME_CSV})
         if(EXISTS "${GAME_DIR}/options.ini")
             list(APPEND GAME_FILES "${GAME_DIR}/options.ini")
         endif()

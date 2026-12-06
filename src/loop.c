@@ -1060,7 +1060,9 @@ int loop(CommandLineArgs args, const char *argv0) {
 #endif
         // iOS debug: reinstall our crash handler AFTER Butterscotch's so it runs
         // last on a fatal signal and dumps a backtrace to the on-device log file.
+#ifdef __APPLE__
         iosInstallCrashHandlers();
+#endif
 
         // Initialize the first room and fire Game Start / Room Start events
         Runner_initFirstRoom(runner);
